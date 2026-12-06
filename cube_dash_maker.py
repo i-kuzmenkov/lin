@@ -32,7 +32,7 @@ exec('NAMES = {\n    "block": "Блок", "ghost_block": "Призрачный �
 _m = types.ModuleType('move_mod')
 _m.__file__ = os.path.join(_TMP, 'move_mod.py'); _m._TMP = _TMP
 sys.modules['move_mod'] = _m
-exec('from tkinter import simpledialog\n\nMOVE_DIRS = {\n    "move_up":    {"dx": 0,  "dy": -1, "label": "ДВ▲", "col": "#ff6b81"},\n    "move_down":  {"dx": 0,  "dy": 1,  "label": "ДВ▼", "col": "#1e90ff"},\n    "move_left":  {"dx": -1, "dy": 0,  "label": "ДВ◄", "col": "#ffa502"},\n    "move_right": {"dx": 1,  "dy": 0,  "label": "ДВ►", "col": "#2ed573"},\n}\n\ndef parse_move(obj):\n    if not isinstance(obj, str):\n        return None, 3\n    base, sep, dist = obj.partition(":")\n    if base in MOVE_DIRS:\n        return base, int(dist) if sep and dist.isdigit() else 3\n    return None, 3\n\ndef ask_distance(app, tool):\n    app.mouse_down = False\n    val = simpledialog.askinteger(\n        "Настройка триггера",\n        "На сколько блоков двигать привязанный объект?",\n        initialvalue=3, minvalue=1, maxvalue=40, parent=app.root\n    )\n    return f"{tool}:{val if val else 3}"\n\ndef init_move(app):\n    app.active_moves = []\n    app.triggered_moves = set()\n    app.move_links = {}\n    app.link_source = None\n\ndef reset_moves(app):\n    app.active_moves.clear()\n    app.triggered_moves.clear()\n    if hasattr(app, "_backup_links"):\n        app.move_links = {k: list(v) for k, v in app._backup_links.items()}\n\ndef handle_link_click(app, gx, gy):\n    base, _ = parse_move(app.level.get((gx, gy)))\n    if base:\n        app.link_source = (gx, gy)\n    elif app.link_source and (gx, gy) in app.level:\n        links = app.move_links.setdefault(app.link_source, [])\n        if (gx, gy) in links:\n            links.remove((gx, gy))\n        else:\n            links.append((gx, gy))\n\ndef draw_links(app, cx, cy, grid):\n    if app.screen_state != "edit":\n        return\n    if app.link_source and app.link_source in app.level:\n        sx, sy = app.link_source[0] * grid - cx, app.link_source[1] * grid - cy\n        app.canvas.create_rectangle(sx - 3, sy - 3, sx + grid + 3, sy + grid + 3, outline="#00ffcc", width=2)\n    for src, targets in list(app.move_links.items()):\n        if src not in app.level:\n            continue\n        x1, y1 = src[0] * grid + grid / 2 - cx, src[1] * grid + grid / 2 - cy\n        for tgt in targets:\n            if tgt in app.level:\n                x2, y2 = tgt[0] * grid + grid / 2 - cx, tgt[1] * grid + grid / 2 - cy\n                app.canvas.create_line(x1, y1, x2, y2, fill="#00ffcc", dash=(3, 5), width=1.5)\n                app.canvas.create_oval(x2-4, y2-4, x2+4, y2+4, fill="#00ffcc", outline="")\n\ndef check_triggers(app, grid):\n    if not app.triggered_moves and not app.active_moves:\n        app._backup_links = {k: list(v) for k, v in app.move_links.items()}\n    px = app.player["x"]\n    for (gx, gy), obj in list(app.level.items()):\n        base, dist = parse_move(obj)\n        if base and (gx, gy) not in app.triggered_moves:\n            if abs(px - gx * grid) <= 25:\n                app.triggered_moves.add((gx, gy))\n                d = MOVE_DIRS[base]\n                linked = app.move_links.get((gx, gy), [])\n                targets = [t for t in linked if t in app.level]\n                for (ox, oy) in targets:\n                    app.active_moves.append({\n                        "from": (ox, oy),\n                        "to": (ox + d["dx"] * dist, oy + d["dy"] * dist),\n                        "type": app.level[(ox, oy)],\n                        "prog": 0.0\n                    })\n\ndef update_moves(app):\n    if not app.active_moves:\n        return\n    still = []\n    for m in app.active_moves:\n        if m["prog"] == 0.0:\n            app.level.pop(m["from"], None)\n        m["prog"] = min(1.0, m["prog"] + 0.05)\n        if m["prog"] >= 1.0:\n            app.level[m["to"]] = m["type"]\n            move_link_coord(app, m["from"], m["to"])\n        else:\n            still.append(m)\n    app.active_moves = still\n\ndef draw_moving(app, cx, cy, grid):\n    for m in app.active_moves:\n        fx, fy = m["from"]; tx, ty = m["to"]; p = m["prog"]\n        app.draw_object((fx + (tx - fx) * p) * grid - cx, (fy + (ty - fy) * p) * grid - cy, m["type"])\n\ndef draw_trigger(canvas, sx, sy, h, grid, obj):\n    base, dist = parse_move(obj)\n    d = MOVE_DIRS[base]\n    canvas.create_line(sx + grid/2, 0, sx + grid/2, h, fill=d["col"], dash=(4, 4), width=2)\n    canvas.create_rectangle(sx + 4, sy + 4, sx + grid - 4, sy + grid - 4, fill="#12121a", outline=d["col"], width=3)\n    canvas.create_text(sx + grid/2, sy + grid/2, text=f"{d[\'label\']}{dist}", fill=d["col"], font=("Sans", 7, "bold"))\n\ndef move_link_coord(app, old_pos, new_pos):\n    links = getattr(app, "move_links", {})\n    if old_pos in links:\n        links[new_pos] = links.pop(old_pos)\n    for src, targets in links.items():\n        links[src] = [new_pos if t == old_pos else t for t in targets]\n\ndef export_links(app, shift_y):\n    res = {}\n    for (sx, sy), targets in getattr(app, "move_links", {}).items():\n        if (sx, sy) in app.level and targets:\n            valid = [[tx, ty + shift_y] for (tx, ty) in targets if (tx, ty) in app.level]\n            if valid:\n                res[f"{sx},{sy + shift_y}"] = valid\n    return res\n\ndef import_links(app, raw_links, shift_y):\n    app.move_links = {}\n    app.link_source = None\n    if not isinstance(raw_links, dict):\n        return\n    for sk, targets in raw_links.items():\n        try:\n            sx, sy = map(int, sk.split(","))\n            app.move_links[(sx, sy + shift_y)] = [(int(tx), int(ty) + shift_y) for tx, ty in targets]\n        except Exception:\n            pass\n', _m.__dict__)
+exec('from tkinter import simpledialog\n\nMOVE_DIRS = {\n    "move_up":    {"dx": 0,  "dy": -1, "label": "ДВ▲", "col": "#ff6b81"},\n    "move_down":  {"dx": 0,  "dy": 1,  "label": "ДВ▼", "col": "#1e90ff"},\n    "move_left":  {"dx": -1, "dy": 0,  "label": "ДВ◄", "col": "#ffa502"},\n    "move_right": {"dx": 1,  "dy": 0,  "label": "ДВ►", "col": "#2ed573"},\n}\n\ndef parse_move(obj):\n    if not isinstance(obj, str):\n        return None, 3\n    base, sep, dist = obj.partition(":")\n    if base in MOVE_DIRS:\n        return base, int(dist) if sep and dist.isdigit() else 3\n    return None, 3\n\ndef ask_distance(app, tool):\n    app.mouse_down = False\n    val = simpledialog.askinteger(\n        "Настройка триггера",\n        "На сколько блоков двигать привязанный объект?",\n        initialvalue=3, minvalue=1, maxvalue=40, parent=app.root\n    )\n    return f"{tool}:{val if val else 3}"\n\ndef init_move(app):\n    app.active_moves = []\n    app.triggered_moves = set()\n    app.move_links = {}\n    app.link_source = None\n\ndef reset_moves(app):\n    app.active_moves.clear()\n    app.triggered_moves.clear()\n    if hasattr(app, "_backup_links"):\n        app.move_links = {k: list(v) for k, v in app._backup_links.items()}\n\ndef handle_link_click(app, gx, gy):\n    import tkinter as tk\n    app.mouse_down = False\n    raw = app.level.get((gx, gy))\n    if not raw:\n        return\n    if getattr(app, "_link_box", None):\n        app._link_box.destroy()\n        app._link_box = None\n    parts = str(raw).split("+")\n    trig_part = next((x for x in parts if parse_move(x)[0]), None)\n    non_trigs = [(i, x) for i, x in enumerate(parts) if not parse_move(x)[0]]\n    if trig_part and (not app.link_source or app.link_source == (gx, gy) or not non_trigs):\n        app.link_source = (gx, gy)\n        return\n    if not app.link_source:\n        return\n    links = app.move_links.setdefault(app.link_source, [])\n    names = {"block": "Блок", "spike": "Шип", "ghost_block": "Призрачный блок", "slab": "Полублок", "bounce_block": "Пружинящий блок", "break_block": "Хрупкий блок", "kill_zone": "Смертельная зона", "orb_yellow": "Жёлтая сфера", "pad_yellow": "Батут", "coin": "Монета", "goal": "Финиш"}\n    def tog_item(it):\n        if (gx, gy) in links: links.remove((gx, gy))\n        if it in links: links.remove(it)\n        else: links.append(it)\n    if len(non_trigs) == 1:\n        tog_item((gx, gy, non_trigs[0][0]))\n        return\n    box = tk.Frame(app.main_container, bg="#12121a", bd=2, relief=tk.RIDGE)\n    box.place(relx=0.5, rely=0.5, anchor="center", width=380, height=90 + len(non_trigs) * 38)\n    app._link_box = box\n    tk.Label(box, text="Какой объект вы хотите передвинуть?", font=("Sans", 10, "bold"), bg="#12121a", fg="#00ffcc").pack(pady=(10, 6))\n    for idx, pt in non_trigs:\n        base = pt.split("*")[0].split("@")[0].replace(":inv", "")\n        title = names.get(base, base)\n        it = (gx, gy, idx)\n        linked = it in links or (gx, gy) in links\n        lbl = f"Отключить: {title}" if linked else f"Двигать: {title}"\n        col = "#e17055" if linked else "#00b894"\n        tk.Button(box, text=lbl, font=("Sans", 9, "bold"), bg=col, fg="#12121a", relief=tk.FLAT, width=32, pady=4, command=lambda x=it: (tog_item(x), box.destroy(), setattr(app, "_link_box", None))).pack(pady=3)\n    tk.Button(box, text="Закрыть", font=("Sans", 9, "bold"), bg="#d63031", fg="white", relief=tk.FLAT, width=18, pady=3, command=lambda: (box.destroy(), setattr(app, "_link_box", None))).pack(pady=(6, 4))\n\ndef draw_links(app, cx, cy, grid):\n    if app.screen_state != "edit":\n        return\n    if app.link_source and app.link_source in app.level:\n        sx, sy = app.link_source[0] * grid - cx, app.link_source[1] * grid - cy\n        app.canvas.create_rectangle(sx - 3, sy - 3, sx + grid + 3, sy + grid + 3, outline="#00ffcc", width=2)\n    for src, targets in list(app.move_links.items()):\n        if src not in app.level:\n            continue\n        x1, y1 = src[0] * grid + grid / 2 - cx, src[1] * grid + grid / 2 - cy\n        for tgt in targets:\n            tx, ty = tgt[0], tgt[1]\n            if (tx, ty) in app.level:\n                x2, y2 = tx * grid + grid / 2 - cx, ty * grid + grid / 2 - cy\n                app.canvas.create_line(x1, y1, x2, y2, fill="#00ffcc", dash=(3, 5), width=1.5)\n                app.canvas.create_oval(x2-4, y2-4, x2+4, y2+4, fill="#00ffcc", outline="")\n\ndef check_triggers(app, grid):\n    if not app.triggered_moves and not app.active_moves:\n        app._backup_links = {k: list(v) for k, v in app.move_links.items()}\n    px = app.player["x"]\n    for (gx, gy), obj in list(app.level.items()):\n        base, dist = next((parse_move(x) for x in str(obj).split("+") if parse_move(x)[0]), (None, 3))\n        if base and (gx, gy) not in app.triggered_moves:\n            if px >= gx * grid:\n                app.triggered_moves.add((gx, gy))\n                d = MOVE_DIRS[base]\n                by_cell = {}\n                for tgt in list(app.move_links.get((gx, gy), [])):\n                    ox, oy = tgt[0], tgt[1]\n                    sidx = tgt[2] if len(tgt) > 2 else None\n                    by_cell.setdefault((ox, oy), []).append(sidx)\n                for (ox, oy), idxs in by_cell.items():\n                    if (ox, oy) not in app.level:\n                        continue\n                    parts = str(app.level[(ox, oy)]).split("+")\n                    if None in idxs:\n                        m_type = app.level.pop((ox, oy))\n                        app.active_moves.append({"from": (ox, oy), "to": (ox + d["dx"] * dist, oy + d["dy"] * dist), "type": m_type, "prog": 0.01})\n                    else:\n                        for sidx in sorted(set(idxs), reverse=True):\n                            if 0 <= sidx < len(parts):\n                                m_type = parts.pop(sidx)\n                                app.active_moves.append({"from": (ox, oy), "to": (ox + d["dx"] * dist, oy + d["dy"] * dist), "type": m_type, "prog": 0.01})\n                        if parts: app.level[(ox, oy)] = "+".join(parts)\n                        else: app.level.pop((ox, oy), None)\n\ndef update_moves(app):\n    if not app.active_moves:\n        return\n    still = []\n    for m in app.active_moves:\n        m["prog"] = min(1.0, m["prog"] + 0.05)\n        if m["prog"] >= 1.0:\n            cur = app.level.get(m["to"])\n            app.level[m["to"]] = f"{cur}+{m["type"]}" if cur else m["type"]\n        else:\n            still.append(m)\n    app.active_moves = still\n\ndef draw_moving(app, cx, cy, grid):\n    for m in app.active_moves:\n        fx, fy = m["from"]; tx, ty = m["to"]; p = m["prog"]\n        app.draw_object((fx + (tx - fx) * p) * grid - cx, (fy + (ty - fy) * p) * grid - cy, m["type"])\n\ndef draw_trigger(canvas, sx, sy, h, grid, obj):\n    base, dist = parse_move(obj)\n    d = MOVE_DIRS[base]\n    canvas.create_line(sx + grid/2, 0, sx + grid/2, h, fill=d["col"], dash=(4, 4), width=2)\n    canvas.create_rectangle(sx + 4, sy + 4, sx + grid - 4, sy + grid - 4, fill="#12121a", outline=d["col"], width=3)\n    canvas.create_text(sx + grid/2, sy + grid/2, text=f"{d[\'label\']}{dist}", fill=d["col"], font=("Sans", 7, "bold"))\n\ndef move_link_coord(app, old_pos, new_pos):\n    links = getattr(app, "move_links", {})\n    if old_pos in links:\n        links[new_pos] = links.pop(old_pos)\n    for src, targets in links.items():\n        links[src] = [new_pos if t == old_pos else t for t in targets]\n\ndef export_links(app, shift_y):\n    res = {}\n    for (sx, sy), targets in getattr(app, "move_links", {}).items():\n        if (sx, sy) in app.level and targets:\n            valid = [[tx, ty + shift_y] for (tx, ty) in targets if (tx, ty) in app.level]\n            if valid:\n                res[f"{sx},{sy + shift_y}"] = valid\n    return res\n\ndef import_links(app, raw_links, shift_y):\n    app.move_links = {}\n    app.link_source = None\n    if not isinstance(raw_links, dict):\n        return\n    for sk, targets in raw_links.items():\n        try:\n            sx, sy = map(int, sk.split(","))\n            app.move_links[(sx, sy + shift_y)] = [(int(tx), int(ty) + shift_y) for tx, ty in targets]\n        except Exception:\n            pass\n', _m.__dict__)
 
 _m = types.ModuleType('bee_mod')
 _m.__file__ = os.path.join(_TMP, 'bee_mod.py'); _m._TMP = _TMP
@@ -694,7 +694,28 @@ class CubeDashApp:
             self.level[(gx, gy)] = move_mod.ask_distance(self, self.tool)
             return
         if erase or self.tool == "erase":
-            self.level.pop((gx, gy), None)
+            self.mouse_down = False
+            cur = self.level.get((gx, gy))
+            if not cur:
+                return
+            parts = str(cur).split("+")
+            if len(parts) <= 1:
+                self.level.pop((gx, gy), None)
+            else:
+                if getattr(self, "_erase_box", None):
+                    self._erase_box.destroy()
+                box = tk.Frame(self.main_container, bg="#12121a", bd=2, relief=tk.RIDGE)
+                box.place(relx=0.5, rely=0.5, anchor="center", width=340, height=75 + len(parts) * 34)
+                self._erase_box = box
+                tk.Label(box, text="Что именно стереть в этой клетке?", font=("Sans", 9, "bold"), bg="#12121a", fg="#ff4757").pack(pady=(8, 6))
+                def del_part(idx):
+                    rem = [x for i, x in enumerate(parts) if i != idx]
+                    if rem: self.level[(gx, gy)] = "+".join(rem)
+                    else: self.level.pop((gx, gy), None)
+                    box.destroy(); self._erase_box = None
+                for i, pt in enumerate(parts):
+                    tk.Button(box, text=f"Удалить слой: {pt}", font=("Sans", 9, "bold"), bg="#2b2b40", fg="white", relief=tk.FLAT, width=30, pady=3, command=lambda idx=i: del_part(idx)).pack(pady=2)
+                tk.Button(box, text="Стереть всё в клетке", font=("Sans", 9, "bold"), bg="#d63031", fg="white", relief=tk.FLAT, width=30, pady=3, command=lambda: (self.level.pop((gx, gy), None), box.destroy(), setattr(self, "_erase_box", None))).pack(pady=3)
         elif self.tool == "bg_trigger":
             self.mouse_down = False
             picked = colorchooser.askcolor(title="Выбери цвет фона при входе в эту зону", color="#2c1638")
@@ -702,7 +723,12 @@ class CubeDashApp:
             self.bg_idx += 1
             self.level[(gx, gy)] = f"bg:{col}"
         else:
-            self.level[(gx, gy)] = self.tool
+            self.mouse_down = False
+            cur = self.level.get((gx, gy))
+            if cur and self.tool not in str(cur).split("+"):
+                self.level[(gx, gy)] = f"{cur}+{self.tool}"
+            elif not cur:
+                self.level[(gx, gy)] = self.tool
 
     @staticmethod
     def rects_collide(r1, r2):
@@ -776,7 +802,11 @@ class CubeDashApp:
         px, py = self.player["x"], self.player["y"]
         p_box = (px + 3, py + 3, px + GRID - 3, py + GRID - 3)
 
+        expanded_items = []
         for (gx, gy), raw_obj in self.level.items():
+            for part in (str(raw_obj).split("+") if isinstance(raw_obj, str) else [raw_obj]):
+                expanded_items.append(((gx, gy), part))
+        for (gx, gy), raw_obj in expanded_items:
             obj, _ = tilt_mod.parse_tilt(raw_obj)
             if obj == "block":
                 b_box = (gx * GRID, gy * GRID, (gx + 1) * GRID, (gy + 1) * GRID)
@@ -803,7 +833,11 @@ class CubeDashApp:
         px, py = self.player["x"], self.player["y"]
         p_box = (px + 3, py, px + GRID - 3, py + GRID)
 
+        expanded_items = []
         for (gx, gy), raw_obj in self.level.items():
+            for part in (str(raw_obj).split("+") if isinstance(raw_obj, str) else [raw_obj]):
+                expanded_items.append(((gx, gy), part))
+        for (gx, gy), raw_obj in expanded_items:
             obj, _ = tilt_mod.parse_tilt(raw_obj)
             if isinstance(obj, str) and obj.startswith("bg:"):
                 if abs(self.player["x"] - gx * GRID) <= SPEED:
@@ -895,6 +929,10 @@ class CubeDashApp:
         self.camera_y += (target_cy - self.camera_y) * 0.15
 
     def draw_object(self, sx, sy, obj, highlight=False, used=False):
+        if isinstance(obj, str) and "+" in obj:
+            for part in obj.split("+"):
+                self.draw_object(sx, sy, part, highlight=highlight, used=used)
+            return
         if isinstance(obj, str) and obj.endswith(":inv"):
             if self.screen_state == "play" and not highlight: return
             self.draw_object(sx, sy, obj[:-4], highlight=True, used=used)
@@ -1007,7 +1045,11 @@ class CubeDashApp:
             self.canvas.create_rectangle(0, floor_screen_y, WIDTH, HEIGHT, fill="#0f0f1a", outline="")
             self.canvas.create_line(0, floor_screen_y, WIDTH, floor_screen_y, fill="#00ffcc", width=2)
 
+        expanded_items = []
         for (gx, gy), raw_obj in self.level.items():
+            for part in (str(raw_obj).split("+") if isinstance(raw_obj, str) else [raw_obj]):
+                expanded_items.append(((gx, gy), part))
+        for (gx, gy), raw_obj in expanded_items:
             obj, _ = tilt_mod.parse_tilt(raw_obj)
             sx, sy = gx * GRID - cx, gy * GRID - cy
             if sx + GRID < 0 or sx > WIDTH or sy + GRID < 0 or sy > HEIGHT:
