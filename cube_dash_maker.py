@@ -135,6 +135,98 @@ def get_default_levels():
     }
 
 
+
+def _nav_menu_gamepad(app, dy, press_ok, press_back):
+    import tkinter as tk
+    btns = []
+    def collect(w):
+        for c in w.winfo_children():
+            if isinstance(c, tk.Button) and str(c.cget("state")) != "disabled":
+                btns.append(c)
+            collect(c)
+    collect(app.main_container)
+    if not btns:
+        return
+    idx = getattr(app, "_menu_pad_idx", 0) % len(btns)
+    if dy != 0:
+        idx = (idx + dy) % len(btns)
+        app._menu_pad_idx = idx
+    for i, b in enumerate(btns):
+        try:
+            b.configure(highlightthickness=3 if i == idx else 0, highlightbackground="#00ffcc")
+        except Exception:
+            pass
+    if press_ok:
+        btns[idx].invoke()
+    elif press_back:
+        for b in btns:
+            if "назад" in str(b.cget("text")).lower() or "меню" in str(b.cget("text")).lower():
+                b.invoke()
+                break
+
+def _start_linux_pad(app):
+    if getattr(app, "_pad_thread_started", False):
+        return
+    app._pad_thread_started = True
+    app._pad_held = False
+    app._pad_pulse = False
+    app._pad_menu_dy = 0
+    app._pad_menu_ok = False
+    app._pad_pause = False
+    import glob, os, struct, threading
+    def reader():
+        while True:
+            devs = sorted(glob.glob("/dev/input/js*"))
+            if not devs:
+                import time; time.sleep(1.0); continue
+            try:
+                with open(devs[0], "rb") as f:
+                    while True:
+                        ev = f.read(8)
+                        if not ev or len(ev) < 8: break
+                        _, val, etype, num = struct.unpack("IhBB", ev)
+                        etype &= ~0x80
+                        if etype == 1:
+                            pressed = (val == 1)
+                            if num in (6, 7, 8, 9) and pressed:
+                                app._pad_pause = True
+                            else:
+                                app._pad_held = pressed
+                                if pressed:
+                                    app._pad_pulse = True
+                                    app._pad_menu_ok = True
+                        elif etype == 2 and num in (1, 5, 7):
+                            if val < -16000:
+                                app._pad_menu_dy = -1
+                                if num == 7: app._pad_held = True; app._pad_pulse = True
+                            elif val > 16000:
+                                app._pad_menu_dy = 1
+                            elif num == 7:
+                                app._pad_held = False
+            except Exception:
+                import time; time.sleep(1.0)
+    threading.Thread(target=reader, daemon=True).start()
+
+def _poll_gamepad(app):
+    _start_linux_pad(app)
+    if getattr(app, "_pad_pulse", False):
+        app._pad_pulse = False
+        app.jump_just_pressed = True
+        if app.screen_state == "play" and getattr(app, "won", False):
+            app.checkpoints.clear(); app.reset_player()
+    if getattr(app, "_pad_pause", False):
+        app._pad_pause = False
+        if app.screen_state in ("edit", "play"):
+            practice_mod.toggle_pause(app)
+    if app.screen_state == "menu":
+        dy = getattr(app, "_pad_menu_dy", 0)
+        ok = getattr(app, "_pad_menu_ok", False)
+        app._pad_menu_dy = 0
+        app._pad_menu_ok = False
+        if dy != 0 or ok:
+            _nav_menu_gamepad(app, dy, ok, False)
+    return bool(getattr(app, "_pad_held", False))
+
 class CubeDashApp:
     def __init__(self, root):
         self.root = root
@@ -1075,6 +1167,7 @@ class CubeDashApp:
 
     def loop(self):
         self._tick = getattr(self, "_tick", 0) + 1
+        if self.screen_state == "menu": _poll_gamepad(self)
         self.update()
         self.draw()
         self.root.after(FPS_MS, self.loop)

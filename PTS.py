@@ -140,7 +140,7 @@ def go_to_menu():
         f.place_forget()
     btn_top_pause.place_forget()
     menu_frame.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
-    menu_frame.lift()
+    menu_frame.lift(); highlight_menu()
 
 def toggle_pause(e=None):
     global game_state
@@ -148,7 +148,7 @@ def toggle_pause(e=None):
         game_state = "pause"
         keys.clear()
         pause_frame.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
-        pause_frame.lift()
+        pause_frame.lift(); highlight_menu()
     elif game_state == "pause":
         resume_game()
 
@@ -161,7 +161,7 @@ def trigger_game_over():
     keys.clear()
     btn_top_pause.place_forget()
     gameover_frame.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
-    gameover_frame.lift()
+    gameover_frame.lift(); highlight_menu()
 
 def update_shop_btns():
     shop_bal.config(text=f"Ваш баланс: {money}р")
@@ -179,7 +179,7 @@ def open_shop():
 def close_shop():
     shop_frame.place_forget()
     menu_frame.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
-    menu_frame.lift()
+    menu_frame.lift(); highlight_menu()
 
 def buy_color():
     global money, bus_color, cost_color
@@ -253,21 +253,30 @@ def toggle_doors():
 
 def key_down(e):
     ks = e.keysym.lower()
-    if ks == "escape":
+    if game_state != "play":
+        if e.keycode in (25, 111, 19) or ks in ("w", "up", "cyrillic_tse", "ц"):
+            nav_move(-1); return
+        elif e.keycode in (39, 116, 20) or ks in ("s", "down", "cyrillic_yeru", "ы"):
+            nav_move(1); return
+        elif e.keycode in (36, 65, 96, 104) or ks in ("return", "space", "button_a"):
+            nav_confirm(); return
+        elif e.keycode == 97 or ks == "button_b":
+            nav_back(); return
+    if ks in ("escape", "button_start", "menu") or e.keycode == 108:
         toggle_pause()
         return
-    if e.keycode in (25, 111) or ks in ("w", "up", "cyrillic_tse", "ц"):
+    if e.keycode in (25, 111, 19, 96, 103) or ks in ("w", "up", "cyrillic_tse", "ц", "button_a", "button_r1", "button_r2", "return"):
         keys.add("w")
-    elif e.keycode in (39, 116) or ks in ("s", "down", "cyrillic_yeru", "ы"):
+    elif e.keycode in (39, 116, 20, 97, 102) or ks in ("s", "down", "cyrillic_yeru", "ы", "button_b", "button_l1", "button_l2"):
         keys.add("s")
-    elif e.keycode == 65 or ks == "space":
+    elif e.keycode in (65, 99, 100) or ks in ("space", "button_x", "button_y"):
         toggle_doors()
 
 def key_up(e):
     ks = e.keysym.lower()
-    if e.keycode in (25, 111) or ks in ("w", "up", "cyrillic_tse", "ц"):
+    if e.keycode in (25, 111, 19, 96, 103) or ks in ("w", "up", "cyrillic_tse", "ц", "button_a", "button_r1", "button_r2", "return"):
         keys.discard("w")
-    elif e.keycode in (39, 116) or ks in ("s", "down", "cyrillic_yeru", "ы"):
+    elif e.keycode in (39, 116, 20, 97, 102) or ks in ("s", "down", "cyrillic_yeru", "ы", "button_b", "button_l1", "button_l2"):
         keys.discard("s")
 
 root.bind_all("<KeyPress>", key_down)
@@ -386,6 +395,107 @@ def draw_all():
     if rw > 10 and rh > 10:
         canvas.scale("all", 0, 0, rh / BASE_H, rh / BASE_H)
 
+import struct, threading
+
+menu_idx = 0
+
+def _active_buttons():
+    if game_state == "menu":
+        if shop_frame.winfo_ismapped():
+            return [w for w in shop_frame.winfo_children() if isinstance(w, tk.Button)]
+        return [w for w in menu_frame.winfo_children() if isinstance(w, tk.Button)]
+    elif game_state == "pause":
+        return [w for w in pause_frame.winfo_children() if isinstance(w, tk.Button)]
+    elif game_state == "gameover":
+        return [w for w in gameover_frame.winfo_children() if isinstance(w, tk.Button)]
+    return []
+
+def highlight_menu():
+    btns = _active_buttons()
+    if not btns:
+        return
+    global menu_idx
+    menu_idx %= len(btns)
+    for i, b in enumerate(btns):
+        if i == menu_idx:
+            b.config(relief=tk.SOLID, bd=3, highlightbackground="#fbc531", highlightthickness=3)
+        else:
+            b.config(relief=tk.RAISED, bd=1, highlightthickness=0)
+
+def nav_move(step):
+    global menu_idx
+    if game_state == "play":
+        return
+    btns = _active_buttons()
+    if btns:
+        menu_idx = (menu_idx + step) % len(btns)
+        highlight_menu()
+
+def nav_confirm():
+    if game_state == "play":
+        return
+    btns = _active_buttons()
+    if btns:
+        btns[menu_idx % len(btns)].invoke()
+        root.after(50, highlight_menu)
+
+def nav_back():
+    if game_state == "menu" and shop_frame.winfo_ismapped():
+        close_shop()
+        root.after(50, highlight_menu)
+
+
+gp_gas, gp_brake = False, False
+
+def _js_worker():
+    global gp_gas, gp_brake
+    if not os.path.exists("/dev/input/js0"):
+        return
+    try:
+        with open("/dev/input/js0", "rb") as js:
+            while True:
+                ev = js.read(8)
+                if not ev:
+                    break
+                _, val, etype, num = struct.unpack("IhBB", ev)
+                etype &= ~0x80
+                if etype == 1:  # Кнопки геймпада
+                    pressed = (val == 1)
+                    if num == 0 and pressed and game_state != "play":
+                        root.after(0, nav_confirm)
+                    elif num == 1 and pressed and game_state != "play":
+                        root.after(0, nav_back)
+                    elif num in (0, 5, 7):    # A / Крестик / R1 / R2 -> Газ
+                        gp_gas = pressed
+                    elif num in (1, 4, 6):    # B / Кружок / L1 / L2 -> Тормоз
+                        gp_brake = pressed
+                    elif num in (2, 3) and pressed:  # X / Y -> Двери
+                        root.after(0, toggle_doors)
+                    elif num in (7, 8, 9) and pressed:  # Start -> Пауза
+                        root.after(0, toggle_pause)
+                elif etype == 2:  # Стики и триггеры
+                    if num in (1, 7):  # Левый стик Y или крестовина вверх/вниз
+                        if game_state != "play":
+                            if val < -15000 and not getattr(_js_worker, "stick_lock", False):
+                                _js_worker.stick_lock = True
+                                root.after(0, lambda: nav_move(-1))
+                            elif val > 15000 and not getattr(_js_worker, "stick_lock", False):
+                                _js_worker.stick_lock = True
+                                root.after(0, lambda: nav_move(1))
+                            elif abs(val) < 8000:
+                                _js_worker.stick_lock = False
+                        else:
+                            gp_gas = (val < -12000)
+                            gp_brake = (val > 12000)
+                    elif num in (5, 4):  # Правый триггер RT -> Газ
+                        gp_gas = (val > 5000)
+                    elif num == 2:       # Левый триггер LT -> Тормоз
+                        gp_brake = (val > 5000)
+    except Exception:
+        pass
+
+threading.Thread(target=_js_worker, daemon=True).start()
+
 def loop():
     global speed, dist, money, people, board_timer, alert_text, alert_timer, speed_fine_timer, doors, stop_counter
     if game_state != "play":
@@ -396,8 +506,8 @@ def loop():
         alert_timer -= 1
     if speed_fine_timer > 0:
         speed_fine_timer -= 1
-    gas = btn_gas or ("w" in keys)
-    brake = btn_brake or ("s" in keys)
+    gas = btn_gas or gp_gas or ("w" in keys)
+    brake = btn_brake or gp_brake or ("s" in keys)
     if brake:
         keys.discard("w")
         speed = max(0.0, speed - 0.38)

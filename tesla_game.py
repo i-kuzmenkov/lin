@@ -1,6 +1,9 @@
 import tkinter as tk
 import random
 import math
+import os
+import struct
+import fcntl
 
 WIDTH, HEIGHT = 850, 520
 KEY_LEFT, KEY_RIGHT, KEY_SPACE, KEY_RESTART = {38, 113}, {40, 114}, {65}, {27, 36}
@@ -15,14 +18,116 @@ def get_trick_name(count):
     }
     return names.get(count, f"УЛЬТРА БОЧКА x{count}!")
 
+class LinuxGamepad:
+    """Чтение геймпада напрямую через стандартный интерфейс Linux /dev/input/js0."""
+    def __init__(self):
+        self.fd = None
+        self.connected = False
+        self.axes = {}
+        self.buttons = set()
+        self.just_pressed = set()
+        self.scan_timer = 0
+        self.try_connect()
+
+    def try_connect(self):
+        if self.connected:
+            return
+        for idx in range(4):
+            path = f"/dev/input/js{idx}"
+            if os.path.exists(path):
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+                    self.fd = fd
+                    self.connected = True
+                    self.axes.clear()
+                    self.buttons.clear()
+                    return
+                except OSError:
+                    pass
+
+    def poll(self):
+        self.just_pressed.clear()
+        if not self.connected:
+            self.scan_timer += 1
+            if self.scan_timer >= 60:
+                self.scan_timer = 0
+                self.try_connect()
+            return
+
+        try:
+            while True:
+                data = os.read(self.fd, 8)
+                if not data or len(data) < 8:
+                    break
+                _, value, ev_type, number = struct.unpack("IhBB", data)
+                base_type = ev_type & ~0x80
+                if base_type == 1:
+                    if value == 1:
+                        self.buttons.add(number)
+                        self.just_pressed.add(number)
+                    else:
+                        self.buttons.discard(number)
+                elif base_type == 2:
+                    self.axes[number] = value / 32767.0
+        except BlockingIOError:
+            pass
+        except OSError:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+            self.connected = False
+            self.axes.clear()
+            self.buttons.clear()
+
+    def get_turn(self):
+        if not self.connected:
+            return 0.0
+        # Ось 0 — левый стик по горизонтали (мёртвая зона 0.28 против дрифта)
+        stick_x = self.axes.get(0, 0.0)
+        if abs(stick_x) < 0.28:
+            stick_x = 0.0
+        else:
+            sign = 1.0 if stick_x > 0 else -1.0
+            stick_x = sign * ((abs(stick_x) - 0.28) / 0.72)
+
+        # Ось 6 — стандартная крестовина D-Pad влево/вправо
+        dpad_x = self.axes.get(6, 0.0)
+        if abs(dpad_x) < 0.5:
+            dpad_x = 0.0
+
+        val = stick_x if abs(stick_x) >= abs(dpad_x) else dpad_x
+        return max(-1.0, min(1.0, val))
+
+    def is_thrust(self):
+        if not self.connected:
+            return False
+        # Цифровые кнопки: A/Крестик (0), B/Круг (1), RB/R1 (5), цифровой RT/R2 (7)
+        btn_thrust = bool(self.buttons & {0, 1, 5, 7})
+        # Аналоговый правый курок RT / R2 (в отпущенном виде -1.0, при нажатии > -0.4)
+        rt_axis_5 = self.axes.get(5, -1.0) > -0.4
+        # На некоторых контроллерах RT висит на оси 4 (в покое -1.0 или 0.0, при нажатии > 0.25)
+        rt_axis_4 = self.axes.get(4, -1.0) > 0.25
+        return btn_thrust or rt_axis_5 or rt_axis_4
+
+    def is_action_just_pressed(self):
+        if not self.connected:
+            return False
+        return bool(self.just_pressed & {0, 1, 7, 9})
+
+
 class TeslaGame:
     def __init__(self, root):
         self.root = root
-        self.root.title("Tesla Roadster: Угон с презентации")
+        self.root.title("Tesla Roadster: Угон с презентации (Клавиатура + Геймпад)")
         self.root.resizable(False, False)
         self.canvas = tk.Canvas(root, width=WIDTH, height=HEIGHT, bg="#0a0a1a", highlightthickness=0)
         self.canvas.pack()
 
+        self.gamepad = LinuxGamepad()
         self.pressed, self.timers = set(), {}
         self.root.bind("<KeyPress>", self.on_press)
         self.root.bind("<KeyRelease>", self.on_release)
@@ -38,7 +143,6 @@ class TeslaGame:
             self.root.after_cancel(self.timers.pop(c))
         self.pressed.add(c)
 
-        # Пропуск сценки по Пробелу или Enter
         if self.state == "CUTSCENE" and c in (KEY_SPACE | {36}):
             self.state = "PLAYING"
             self.chaser_timer = 260
@@ -57,12 +161,10 @@ class TeslaGame:
         self.px, self.alt, self.vx, self.vy = 0.0, 0.0, 0.0, 0.0
         self.angle, self.cum_roll = 0.0, 0.0
 
-        # Параметры кат-сцены с презентацией и пустым гаражом за жалюзи
         self.state = "CUTSCENE"
         self.cutscene_timer = 0
-        self.shutter_open = 0.0  # 0.0 = жалюзи закрыты, 1.0 = полностью открыты
+        self.shutter_open = 0.0
 
-        # Полицейская погоня сзади
         self.chaser_timer = 0
         self.chaser_x = 0.0
 
@@ -98,15 +200,21 @@ class TeslaGame:
 
     def update(self):
         self.tick += 1
+        self.gamepad.poll()
 
-        # --- СЮЖЕТНАЯ СЦЕНКА: ИЛОН ОТКРЫВАЕТ ЖАЛЮЗИ, А МАШИНЫ НЕТ ---
+        if self.gamepad.is_action_just_pressed():
+            if self.state == "CUTSCENE":
+                self.state = "PLAYING"
+                self.chaser_timer = 260
+                return
+            elif self.game_over:
+                self.reset()
+                return
+
         if self.state == "CUTSCENE":
             self.cutscene_timer += 1
-            # 0..75 кадров: Илон выступает и нажимает пульт
-            # 75..145 кадров: жалюзи поднимаются вверх, внутри пусто
             if 75 < self.cutscene_timer <= 145:
                 self.shutter_open = min(1.0, self.shutter_open + 0.016)
-            # 240 кадров (~4 сек): Илон объявляет тревогу -> старт погони!
             if self.cutscene_timer >= 245:
                 self.state = "PLAYING"
                 self.chaser_timer = 260
@@ -121,20 +229,23 @@ class TeslaGame:
         if self.landed_timer > 0:
             self.landed_timer -= 1
 
-        # Полицейский перехватчик с сиренами преследует сзади
         if self.chaser_timer > 0:
             self.chaser_timer -= 1
             self.chaser_x += (self.px - self.chaser_x) * 0.08
         elif random.random() < 0.003:
             self.chaser_timer = 170
 
-        turn = int(bool(self.pressed & KEY_RIGHT)) - int(bool(self.pressed & KEY_LEFT))
-        thrust = bool(self.pressed & KEY_SPACE)
+        kb_turn = float(int(bool(self.pressed & KEY_RIGHT)) - int(bool(self.pressed & KEY_LEFT)))
+        gp_turn = self.gamepad.get_turn()
+        turn = gp_turn if abs(gp_turn) > 0.05 else kb_turn
+
+        thrust = bool(self.pressed & KEY_SPACE) or self.gamepad.is_thrust()
+        self.current_thrust = thrust
         in_air = self.alt > 0.5
 
         if in_air:
-            if turn != 0:
-                da = turn * 9.0
+            if abs(turn) > 0.05:
+                da = turn * 9.5
                 self.angle = (self.angle + da) % 360.0
                 self.cum_roll += da
 
@@ -197,60 +308,43 @@ class TeslaGame:
             if 220 < o["z"] < 260 and abs(self.px - o["x"]) < 66:
                 if not o["drone"] and self.alt < 45:
                     self.game_over = True
-                elif o["drone"] and not (self.alt > 0.5 and turn != 0) and abs(self.alt - o["y"]) < 36:
+                elif o["drone"] and not (self.alt > 0.5 and abs(turn) > 0.1) and abs(self.alt - o["y"]) < 36:
                     self.game_over = True
         self.obstacles.sort(key=lambda o: o["z"], reverse=True)
 
     def draw_presentation_cutscene(self):
-        # Фон презентационного зала Tesla Design Studio
         self.canvas.create_rectangle(0, 0, WIDTH, HEIGHT, fill="#080b16", outline="")
-
-        # Прожекторы сверху
         self.canvas.create_polygon(180, 0, 230, 0, 420, 420, 260, 420, fill="#0e172b", outline="")
         self.canvas.create_polygon(620, 0, 670, 0, 620, 420, 460, 420, fill="#0e172b", outline="")
-
-        # Сцена / пол подиума
         self.canvas.create_rectangle(0, 410, WIDTH, HEIGHT, fill="#121624", outline="#00ffff", width=2)
 
-        # Арка выставочного бокса с жалюзи (справа по центру)
         bx1, by1, bx2, by2 = 340, 150, 720, 410
         self.canvas.create_rectangle(bx1 - 14, by1 - 36, bx2 + 14, by2, fill="#1a2033", outline="#3a4a6b", width=3)
         self.canvas.create_text((bx1 + bx2) / 2, by1 - 18, text="T E S L A   R O A D S T E R   P R E M I E R E", fill="#ff2a3c", font=("Arial", 11, "bold"))
 
-        # Внутренность бокса (ПУСТОЙ ПОДИУМ — МАШИНУ УЖЕ УКРАЛИ!)
         self.canvas.create_rectangle(bx1, by1, bx2, by2, fill="#070912", outline="#222a40")
-        # Пустой круглый подиум с неоновой подсветкой
         self.canvas.create_oval(bx1 + 45, by2 - 48, bx2 - 45, by2 - 8, fill="#0f1526", outline="#00ffff", width=2)
-        # Следы шин от резкого старта угонщика и забытый знак
         self.canvas.create_line(bx1 + 110, by2 - 25, bx1 + 80, by2 + 15, fill="#252a38", width=8)
         self.canvas.create_line(bx2 - 110, by2 - 25, bx2 - 80, by2 + 15, fill="#252a38", width=8)
         if self.shutter_open > 0.65:
             self.canvas.create_text((bx1 + bx2) / 2, (by1 + by2) / 2 + 15, text="[ ПОДИУМ ПУСТ — МАШИНА УГНАНА! ]", fill="#ff3355", font=("Arial", 12, "bold"))
 
-        # Металлические жалюзи, которые поднимаются вверх
         full_h = by2 - by1
         cur_h = full_h * (1.0 - self.shutter_open)
         if cur_h > 4:
             self.canvas.create_rectangle(bx1, by1, bx2, by1 + cur_h, fill="#252d42", outline="#556688", width=2)
-            # Горизонтальные ламели жалюзи
             y_slat = by1 + 12
             while y_slat < by1 + cur_h - 4:
                 self.canvas.create_line(bx1 + 3, y_slat, bx2 - 3, y_slat, fill="#161b29", width=2)
                 y_slat += 14
             self.canvas.create_text((bx1 + bx2) / 2, by1 + cur_h / 2, text="TESLA", fill="#8899bb", font=("Arial", 20, "bold"))
 
-        # --- ИЛОН МАСК НА СЦЕНЕ СЛЕВА ---
         ex, ey = 215, 425
         shocked = self.shutter_open > 0.75
-
-        # Тень
         self.canvas.create_oval(ex - 28, ey - 5, ex + 28, ey + 7, fill="#04050a", outline="")
-
-        # Ноги в брюках
         self.canvas.create_line(ex - 8, ey - 48, ex - 10, ey, fill="#182032", width=9)
         self.canvas.create_line(ex + 8, ey - 48, ex + 10, ey, fill="#182032", width=9)
 
-        # Пиджак и футболка SpaceX
         self.canvas.create_polygon(
             ex - 22, ey - 98, ex + 22, ey - 98,
             ex + 18, ey - 46, ex - 18, ey - 46,
@@ -259,22 +353,17 @@ class TeslaGame:
         self.canvas.create_text(ex, ey - 74, text="T", fill="#ff2a3c", font=("Arial", 10, "bold"))
 
         if not shocked:
-            # Илон с улыбкой жмёт на пульт открытия жалюзи
             self.canvas.create_line(ex - 20, ey - 92, ex - 28, ey - 55, fill="#141824", width=7)
             self.canvas.create_line(ex + 20, ey - 92, ex + 46, ey - 76, fill="#141824", width=7)
-            # Пульт в руке
             self.canvas.create_rectangle(ex + 44, ey - 86, ex + 56, ey - 70, fill="#222a3a", outline="#00ffff")
             self.canvas.create_oval(ex + 47, ey - 83, ex + 53, ey - 77, fill="#00ffff", outline="")
         else:
-            # Илон в шоке: левая рука за голову, правая с рацией тревоги!
             self.canvas.create_line(ex - 20, ey - 92, ex - 34, ey - 115, ex - 16, ey - 130, fill="#141824", width=7)
             self.canvas.create_line(ex + 20, ey - 92, ex + 42, ey - 106, fill="#141824", width=7)
-            # Рация в руке с мигающим красным сигналом тревоги
             alarm_c = "#ff1e32" if (self.tick // 4) % 2 == 0 else "#ffdd55"
             self.canvas.create_rectangle(ex + 38, ey - 118, ex + 50, ey - 98, fill="#1f2433", outline=alarm_c, width=2)
             self.canvas.create_line(ex + 44, ey - 118, ex + 44, ey - 130, fill="#8899bb", width=2)
 
-        # Голова Илона Маска и причёска
         self.canvas.create_oval(ex - 17, ey - 134, ex + 17, ey - 98, fill="#f0be9d", outline="#c99372", width=2)
         self.canvas.create_polygon(
             ex - 18, ey - 120, ex - 17, ey - 138, ex + 3, ey - 142,
@@ -282,16 +371,13 @@ class TeslaGame:
             fill="#2b1e16", outline=""
         )
 
-        # Выражение лица (улыбка -> шок, когда увидел пустой подиум)
         self.canvas.create_oval(ex - 9, ey - 121, ex - 4, ey - 116, fill="#111111")
         self.canvas.create_oval(ex + 4, ey - 121, ex + 9, ey - 116, fill="#111111")
         if not shocked:
             self.canvas.create_arc(ex - 9, ey - 115, ex + 9, ey - 104, start=190, extent=160, style=tk.ARC, outline="#8c4a3a", width=2)
         else:
-            # Открытый от удивления рот
             self.canvas.create_oval(ex - 6, ey - 112, ex + 6, ey - 102, fill="#551a1a", outline="#8c4a3a", width=2)
 
-        # Облако диалога сверху
         if self.cutscene_timer <= 75:
             speaker, text_msg, border_c = "ИЛОН МАСК:", "«Дамы и господа! Представляю новый Tesla Roadster!»", "#00ffff"
         elif not shocked:
@@ -303,11 +389,11 @@ class TeslaGame:
         self.canvas.create_text(82, 54, anchor="w", text=speaker, fill=border_c, font=("Arial", 12, "bold"))
         self.canvas.create_text(82, 80, anchor="w", text=text_msg, fill="#ffffff", font=("Arial", 12, "bold"))
 
-        # Мигающая красная рамка тревоги в конце сценки
         if shocked and (self.tick // 5) % 2 == 0:
             self.canvas.create_rectangle(4, 4, WIDTH - 4, HEIGHT - 4, outline="#ff1e32", width=6)
 
-        self.canvas.create_text(WIDTH / 2, HEIGHT - 18, text="Нажмите ПРОБЕЛ, чтобы сразу начать побег от полиции", fill="#8899bb", font=("Arial", 10))
+        skip_hint = "ПРОБЕЛ или Кнопка A (Крестик) на геймпаде — начать побег"
+        self.canvas.create_text(WIDTH / 2, HEIGHT - 18, text=skip_hint, fill="#8899bb", font=("Arial", 10))
 
     def draw_police_car(self, sx, sy, sc):
         self.canvas.create_oval(sx - 68*sc, sy + 4*sc, sx + 68*sc, sy + 20*sc, fill="#06060e", outline="")
@@ -393,7 +479,8 @@ class TeslaGame:
         self.canvas.create_oval(x - 76*sh, gy - 15*sh + 18, x + 76*sh, gy + 15*sh + 18, fill="#05050d", outline="#005566", width=2)
 
         rad = math.radians(self.angle)
-        air, thrust = self.alt > 0.5, bool(self.pressed & KEY_SPACE) and not self.game_over
+        air = self.alt > 0.5
+        thrust = getattr(self, "current_thrust", False) and not self.game_over
 
         if air or thrust:
             self.canvas.create_line(*self.rot([(x-64, y+15), (x-24, y+17)], x, y, rad), fill="#00ffff", width=4)
@@ -427,7 +514,6 @@ class TeslaGame:
     def draw(self):
         self.canvas.delete("all")
 
-        # Если идёт кат-сцена презентации — рисуем сцену с Илоном Маском и жалюзи
         if self.state == "CUTSCENE":
             self.draw_presentation_cutscene()
             return
@@ -466,18 +552,21 @@ class TeslaGame:
 
         self.draw_tesla()
 
-        # Полицейский перехватчик с мигалками на хвосте во время погони
         if self.chaser_timer > 0 and not self.game_over:
             cx, cy, csc = self.proj(self.chaser_x, 0, 165)
             self.draw_police_car(cx, cy, csc)
             flash_c = "#ff1e32" if (self.tick // 5) % 2 == 0 else "#1e64ff"
             self.canvas.create_rectangle(0, 0, WIDTH, HEIGHT, outline=flash_c, width=6)
-            self.canvas.create_text(WIDTH/2, HEIGHT - 18, text="ВЫ УГНАЛИ ROADSTER! ПОЛИЦИЯ НА ХВОСТЕ — ВЗЛЕТАЙ НА ПРОБЕЛ!", fill=flash_c, font=("Arial", 11, "bold"))
+            self.canvas.create_text(WIDTH/2, HEIGHT - 18, text="ВЫ УГНАЛИ ROADSTER! ПОЛИЦИЯ НА ХВОСТЕ — ВЗЛЕТАЙ!", fill=flash_c, font=("Arial", 11, "bold"))
 
         deg = int(((self.angle + 180.0) % 360.0) - 180.0)
         self.canvas.create_text(20, 22, anchor="w", text=f"Счёт: {int(self.score)}", fill="#ffffff", font=("Arial", 18, "bold"))
         self.canvas.create_text(20, 48, anchor="w", text=f"ПОЛЁТ | КРЕН: {deg}°" if self.alt > 0.5 else "ПОГОНЯ | ГОТОВ К ВЗЛЁТУ", fill="#00ffff" if self.alt > 0.5 else "#ff5566", font=("Arial", 13, "bold"))
-        self.canvas.create_text(20, 72, anchor="w", text="A/D или Стрелки — руль и бочка | ПРОБЕЛ — тяга по наклону", fill="#b4b4c8", font=("Arial", 11))
+        self.canvas.create_text(20, 72, anchor="w", text="A/D или Стик — руль и бочка | ПРОБЕЛ / A / RT — тяга", fill="#b4b4c8", font=("Arial", 11))
+
+        gp_text = "ГЕЙМПАД: ПОДКЛЮЧЁН" if self.gamepad.connected else "ГЕЙМПАД: ПОДКЛЮЧИТЕ (ИЛИ КЛАВИАТУРА)"
+        gp_color = "#44ff88" if self.gamepad.connected else "#778899"
+        self.canvas.create_text(WIDTH - 20, 22, anchor="e", text=gp_text, fill=gp_color, font=("Arial", 10, "bold"))
 
         if self.alt > 0.5 and self.air_rolls > 0:
             trick_title = get_trick_name(self.air_rolls)
@@ -492,7 +581,7 @@ class TeslaGame:
             self.canvas.create_rectangle(WIDTH/2-220, HEIGHT/2-90, WIDTH/2+220, HEIGHT/2+90, fill="#080814", outline="#e61928", width=3)
             self.canvas.create_text(WIDTH/2, HEIGHT/2-35, text="АВАРИЯ!", fill="#e61928", font=("Arial", 32, "bold"))
             self.canvas.create_text(WIDTH/2, HEIGHT/2+15, text=f"Ваш счёт: {int(self.score)}", fill="#ffffff", font=("Arial", 16, "bold"))
-            self.canvas.create_text(WIDTH/2, HEIGHT/2+50, text="Нажмите R или Enter для рестарта", fill="#00ffff", font=("Arial", 12))
+            self.canvas.create_text(WIDTH/2, HEIGHT/2+50, text="R / Enter / Кнопка A (Крестик) для рестарта", fill="#00ffff", font=("Arial", 11))
 
     def loop(self):
         self.update()
