@@ -23,6 +23,8 @@ logs/
 *~
 .DS_Store
 Thumbs.db
+*.sav
+*.save
 
 # Environment variables & secrets
 .env
